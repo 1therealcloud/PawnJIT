@@ -10497,6 +10497,9 @@ bool CompileProgram(AMX* amx, CompiledProgram& program)
             }
         }
 
+        /* a program may end without a jump or a return */
+        a.jmp(invalidInstruction);
+
         a.bind(dispatchLabel);
         EmitDispatch(a, dispatchCount, dispatchAddress, invalidAddress);
 
