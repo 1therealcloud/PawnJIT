@@ -147,6 +147,12 @@ namespace
         pointer while generated Pawn code is running. JitContext::stk is only
         synchronized before external calls / exits.
     */
+    /* SIGN.pri/alt only set the upper bits: they stay as they are for 0..127 */
+    cell SignExtendByte(cell value)
+    {
+        return value | static_cast<cell>(static_cast<int8_t>(static_cast<ucell>(value) & 0xffu));
+    }
+
     void EmitFlushPriAlt(asmjit::x86::Assembler& a)
     {
         using namespace asmjit::x86;
@@ -3397,6 +3403,50 @@ namespace
         return false;
     }
 
+    /*
+        the instructions that can only be reached through the continue edge of
+        the guard while the guarded slot still holds the tested value. being
+        reachable from that edge is not enough: the body of a do-while loop
+        also runs once before the guard does.
+    */
+    template <typename EndsFact>
+    std::vector<uint8_t> FindGuardedInstructions(const ControlFlowGraph& cfg, const std::vector<std::vector<std::size_t>>& reverse, const LoopAnalysis& loops,
+                                                 std::size_t guard, std::size_t branch, std::size_t continueIndex, EndsFact endsFact)
+    {
+        const std::size_t count = cfg.successors.size();
+        std::vector<uint8_t> guarded(count, 0);
+        std::vector<std::size_t> reached{continueIndex};
+        for (std::size_t cursor = 0; cursor < reached.size(); ++cursor)
+        {
+            const std::size_t node = reached[cursor];
+            if (node >= count || guarded[node] != 0 || node == guard || !loops.SameLoop(node, guard))
+                continue;
+            guarded[node] = 1;
+            if (!endsFact(node))
+                reached.insert(reached.end(), cfg.successors[node].begin(), cfg.successors[node].end());
+        }
+
+        std::vector<std::size_t> pending = reached;
+        while (!pending.empty())
+        {
+            const std::size_t node = pending.back();
+            pending.pop_back();
+            if (node >= count || guarded[node] == 0)
+                continue;
+            for (std::size_t predecessor : reverse[node])
+            {
+                const bool fromGuard = predecessor == branch && node == continueIndex;
+                if (!fromGuard && (guarded[predecessor] == 0 || endsFact(predecessor)))
+                {
+                    guarded[node] = 0;
+                    pending.insert(pending.end(), cfg.successors[node].begin(), cfg.successors[node].end());
+                    break;
+                }
+            }
+        }
+        return guarded;
+    }
+
     LoopRangeAnalysis BuildLoopRangeAnalysis(AMX* amx, const DecodedProgram& decoded, const ControlFlowGraph& cfg, const LoopAnalysis& loops,
                                              const LoopMemorySummary& memorySummary)
     {
@@ -3457,12 +3507,8 @@ namespace
             }
 
             const bool componentClobbered = componentId >= memorySummary.clobberBarrier.size() || memorySummary.clobberBarrier[componentId] != 0;
-            if (componentClobbered)
-
-                if (externalEdges != 1 || externalPredecessor >= count || entryNode >= count || entryNode >= loops.loopHeader.size() || loops.loopHeader[entryNode] == 0)
-                {
-                    continue;
-                }
+            const bool singleEntry =
+                externalEdges == 1 && externalPredecessor < count && entryNode < count && entryNode < loops.loopHeader.size() && loops.loopHeader[entryNode] != 0;
 
             for (std::size_t guard : members)
             {
@@ -3482,6 +3528,9 @@ namespace
                 {
                     continue;
                 }
+                /* a jump into the middle of the guard would compare something else */
+                if (reverse[guard + 1].size() != 1 || reverse[guard + 2].size() != 1 || reverse[guard + 3].size() != 1)
+                    continue;
 
                 cell boundValue = 0;
                 if (boundInstruction.opcode == Opcode::CONST_ALT && !boundInstruction.operands.empty())
@@ -3491,7 +3540,7 @@ namespace
                 else
                 {
                     LoopSlot boundSlot;
-                    if (!DecodeLoopLoad(boundInstruction, false, boundSlot) || !memorySummary.IsInvariant(loops, guard, boundSlot) ||
+                    if (!singleEntry || !DecodeLoopLoad(boundInstruction, false, boundSlot) || !memorySummary.IsInvariant(loops, guard, boundSlot) ||
                         !FindLoopEntryConstant(decoded, cfg, reverse, loops, memorySummary, componentId, externalPredecessor, boundSlot, boundValue))
                     {
                         continue;
@@ -3534,32 +3583,9 @@ namespace
                 guardFact.slot = induction;
                 guardFact.maxInclusive = static_cast<cell>(max64);
                 guardFact.nonNegative = compare.opcode == Opcode::LESS || compare.opcode == Opcode::LEQ;
-                guardFact.safeInstruction.assign(count, 0);
-
-                std::vector<std::size_t> guardQueue{continueIndex};
-                for (std::size_t cursor = 0; cursor < guardQueue.size(); ++cursor)
-                {
-                    const std::size_t node = guardQueue[cursor];
-                    if (node >= count || guardFact.safeInstruction[node] != 0 || loops.component[node] != static_cast<int32_t>(componentId) || node == guard)
-                    {
-                        continue;
-                    }
-
-                    guardFact.safeInstruction[node] = 1;
-
-                    if (memorySummary.MayClobberSlot(node, induction) || IsLoopIndirectControlBarrier(decoded.instructions[node]))
-                    {
-                        continue;
-                    }
-
-                    for (std::size_t successor : cfg.successors[node])
-                    {
-                        if (successor < count && successor != guard && loops.component[successor] == static_cast<int32_t>(componentId))
-                        {
-                            guardQueue.push_back(successor);
-                        }
-                    }
-                }
+                guardFact.safeInstruction = FindGuardedInstructions(cfg, reverse, loops, guard, guard + 3, continueIndex, [&](std::size_t node) {
+                    return memorySummary.MayClobberSlot(node, induction) || IsLoopIndirectControlBarrier(decoded.instructions[node]);
+                });
 
                 analysis.guardFacts.push_back(std::move(guardFact));
 
@@ -3570,7 +3596,7 @@ namespace
                     stronger proof conservative even though guard-local facts
                     above remain useful before the clobber point.
                 */
-                if (componentClobbered)
+                if (componentClobbered || !singleEntry)
                     continue;
 
                 std::size_t updateIndex = count;
@@ -3622,26 +3648,8 @@ namespace
                 fact.slot = induction;
                 fact.minInclusive = initialValue;
                 fact.maxInclusive = static_cast<cell>(max64);
-                fact.safeInstruction.assign(count, 0);
-
-                std::vector<std::size_t> queue;
-                queue.push_back(continueIndex);
-                for (std::size_t cursor = 0; cursor < queue.size(); ++cursor)
-                {
-                    const std::size_t node = queue[cursor];
-                    if (node >= count || fact.safeInstruction[node] != 0 || loops.component[node] != static_cast<int32_t>(componentId) || node == updateIndex || node == guard)
-                    {
-                        continue;
-                    }
-                    fact.safeInstruction[node] = 1;
-                    for (std::size_t successor : cfg.successors[node])
-                    {
-                        if (successor < count && successor != updateIndex && successor != guard && loops.component[successor] == static_cast<int32_t>(componentId))
-                        {
-                            queue.push_back(successor);
-                        }
-                    }
-                }
+                fact.safeInstruction =
+                    FindGuardedInstructions(cfg, reverse, loops, guard, guard + 3, continueIndex, [updateIndex](std::size_t node) { return node == updateIndex; });
 
                 analysis.facts.push_back(std::move(fact));
                 break;
@@ -5061,13 +5069,13 @@ namespace
             case Opcode::SIGN_PRI:
                 if (!state.priKnown)
                     return false;
-                state.pri = static_cast<cell>(static_cast<int8_t>(static_cast<ucell>(state.pri) & 0xffu));
+                state.pri = SignExtendByte(state.pri);
                 return true;
 
             case Opcode::SIGN_ALT:
                 if (!state.altKnown)
                     return false;
-                state.alt = static_cast<cell>(static_cast<int8_t>(static_cast<ucell>(state.alt) & 0xffu));
+                state.alt = SignExtendByte(state.alt);
                 return true;
 
             case Opcode::EQ:
@@ -5899,13 +5907,13 @@ namespace
 
             case Opcode::SIGN_PRI:
                 if (state.pri.origin == SymbolicOrigin::Constant)
-                    state.pri = MakeSymbolicConstant(static_cast<cell>(static_cast<int8_t>(static_cast<ucell>(state.pri.constant) & 0xffu)));
+                    state.pri = MakeSymbolicConstant(SignExtendByte(state.pri.constant));
                 else
                     derivePri();
                 return true;
             case Opcode::SIGN_ALT:
                 if (state.alt.origin == SymbolicOrigin::Constant)
-                    state.alt = MakeSymbolicConstant(static_cast<cell>(static_cast<int8_t>(static_cast<ucell>(state.alt.constant) & 0xffu)));
+                    state.alt = MakeSymbolicConstant(SignExtendByte(state.alt.constant));
                 else
                     deriveAlt();
                 return true;
@@ -8079,11 +8087,13 @@ namespace
                     break;
                 case Opcode::SIGN_PRI:
                     a.mov(eax, edi);
-                    a.movsx(edi, al);
+                    a.movsx(eax, al);
+                    a.or_(edi, eax);
                     break;
                 case Opcode::SIGN_ALT:
                     a.mov(eax, ebx);
-                    a.movsx(ebx, al);
+                    a.movsx(eax, al);
+                    a.or_(ebx, eax);
                     break;
                 case Opcode::EQ:
                 case Opcode::NEQ:
@@ -9927,12 +9937,14 @@ bool CompileProgram(AMX* amx, CompiledProgram& program)
 
                 case Opcode::SIGN_PRI:
                     a.mov(eax, edi);
-                    a.movsx(edi, al);
+                    a.movsx(eax, al);
+                    a.or_(edi, eax);
                     break;
 
                 case Opcode::SIGN_ALT:
                     a.mov(eax, ebx);
-                    a.movsx(ebx, al);
+                    a.movsx(eax, al);
+                    a.or_(ebx, eax);
                     break;
 
                 case Opcode::EQ:
