@@ -60,6 +60,7 @@ struct JitContext
     uint32_t hostCallEsp16 = 0;
     JitContext* parentActive = nullptr;
     const CompiledProgram* mutableProgram = nullptr;
+    uint32_t faultCode = 0;
 };
 
 /*
@@ -81,6 +82,8 @@ struct CompiledProgram
     cell codeSize = 0;
     unsigned char* nativeCode = nullptr;
     std::size_t nativeCodeSize = 0;
+    /* leaves the generated code once ESP is hostEsp again */
+    unsigned char* faultExit = nullptr;
     cell hlw = 0;
     cell stp = 0;
     cell topReturn = kTopReturn;

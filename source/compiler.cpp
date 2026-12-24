@@ -10552,6 +10552,7 @@ bool CompileProgram(AMX* amx, CompiledProgram& program)
         EmitFlushVmRegisters(a, dataBase);
         a.mov(eax, Ctx(offsetof(JitContext, error)));
         a.mov(esp, Ctx(offsetof(JitContext, hostEsp)));
+        const std::size_t faultExitOffset = a.offset();
         a.pop(esi);
         a.pop(ebp);
         a.pop(edi);
@@ -10641,6 +10642,7 @@ bool CompileProgram(AMX* amx, CompiledProgram& program)
         candidate.codeSize = decoded.codeSize;
         candidate.nativeCode = base;
         candidate.nativeCodeSize = nativeCodeSize;
+        candidate.faultExit = base + faultExitOffset;
         candidate.hlw = amx->hlw;
         candidate.stp = amx->stp;
 

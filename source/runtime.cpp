@@ -317,7 +317,7 @@ namespace
     }
 
 #if defined(_WIN32) && defined(_MSC_VER)
-    int FilterGeneratedCodeFault(EXCEPTION_POINTERS* pointers, const CompiledProgram* program, uint32_t* faultCode)
+    int FilterGeneratedCodeFault(EXCEPTION_POINTERS* pointers, const CompiledProgram* program, JitContext* context)
     {
         if (pointers == nullptr || pointers->ExceptionRecord == nullptr || program == nullptr || program->nativeCode == nullptr || program->nativeCodeSize == 0)
         {
@@ -344,9 +344,15 @@ namespace
             case EXCEPTION_ILLEGAL_INSTRUCTION:
             case EXCEPTION_PRIV_INSTRUCTION:
                 g_internalMemoryHelperFaultScope = false;
-                if (faultCode != nullptr)
-                    *faultCode = code;
-                return EXCEPTION_EXECUTE_HANDLER;
+                /*
+                    RtlUnwind fails with STATUS_INVALID_UNWIND_TARGET when the
+                    Pawn stack is above the host one, which ends the process.
+                    continue at the exit of the generated code instead.
+                */
+                context->faultCode = code;
+                pointers->ContextRecord->Eip = static_cast<DWORD>(reinterpret_cast<uintptr_t>(program->faultExit));
+                pointers->ContextRecord->Esp = context->hostEsp;
+                return EXCEPTION_CONTINUE_EXECUTION;
             default:
                 return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -715,9 +721,13 @@ namespace
         {
             result.error = program.entry(context);
         }
-        __except (FilterGeneratedCodeFault(GetExceptionInformation(), &program, &result.faultCode))
+        __except (FilterGeneratedCodeFault(GetExceptionInformation(), &program, context))
+        {
+        }
+        if (context->faultCode != 0)
         {
             result.faulted = true;
+            result.faultCode = context->faultCode;
             result.error = MapCpuFaultToAmxError(result.faultCode);
         }
 #elif defined(__linux__)
