@@ -61,3 +61,29 @@ target_include_directories(PawnJIT SYSTEM PRIVATE
 )
 target_link_libraries(PawnJIT PRIVATE omp-sdk subhook asmjit::asmjit)
 set_target_properties(PawnJIT PROPERTIES PREFIX "")
+
+option(PAWNJIT_BUILD_TESTS "Build the test VM" OFF)
+if(PAWNJIT_BUILD_TESTS)
+    add_executable(vm
+        tests/vm/vm.cpp
+        tests/vm/fuzz.cpp
+        source/decoder.cpp
+        source/runtime.cpp
+        source/compiler.cpp
+        "${THIRD_PARTY}/compiler/source/amx/amx.c"
+    )
+    # always the release interpreter: its asserts would hide what the JIT does with a bad program
+    target_compile_definitions(vm PRIVATE HAVE_STDINT_H=1 PAWN_CELL_SIZE=32 AMX_NODYNALOAD NDEBUG NOMINMAX)
+    target_include_directories(vm SYSTEM PRIVATE
+        "${THIRD_PARTY}/compiler/source"
+        "${THIRD_PARTY}/compiler/source/amx"
+        "${THIRD_PARTY}/compiler/source/linux"
+    )
+    target_link_libraries(vm PRIVATE asmjit::asmjit)
+    if(NOT MSVC)
+        # amx.c calls wcslen without including its header
+        set_source_files_properties("${THIRD_PARTY}/compiler/source/amx/amx.c" PROPERTIES COMPILE_OPTIONS "-include;wchar.h")
+        find_package(Threads REQUIRED)
+        target_link_libraries(vm PRIVATE Threads::Threads)
+    endif()
+endif()
